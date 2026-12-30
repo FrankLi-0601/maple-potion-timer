@@ -84,6 +84,41 @@ class SupplyLogic(unittest.TestCase):
                 self.assertEqual(s.count, left)
                 self.assertAlmostEqual(s.per_hour(), 360, delta=5)
 
+    def hunt(self, s, count, use, pick, seconds, start=0):
+        """一邊練功一邊喝、一邊撿：每 use 秒喝一瓶，每 pick 秒撿到一瓶，兩件事錯開。回傳最後剩幾瓶。"""
+        for t in range(start + 1, start + seconds + 1):
+            count += (t % pick == pick // 2) - (t % use == 0)
+            s.feed(t, count, exp_idle=t % 5)
+        return count
+
+    def test_picked_up_potions_are_subtracted(self):
+        s = core.Supply()
+        self.hunt(s, 1500, 12, 36, 900)  # 每小時喝 300、撿 100，真正少掉 200
+        self.assertAlmostEqual(s.per_hour(), 200, delta=10)
+        self.assertAlmostEqual(s.need(8), 1600, delta=80)
+
+    def test_more_picked_up_than_used(self):
+        """撿的比用的多，不會用完，也不用補。"""
+        s = core.Supply()
+        left = self.hunt(s, 1500, 12, 9, 900)  # 每小時喝 300、撿 400
+        self.assertEqual(s.count, left)
+        self.assertGreater(left, 1500)
+        self.assertAlmostEqual(s.per_hour(), -100, delta=10)
+        self.assertIsNone(s.minutes_left())
+        self.assertEqual(s.need(8), 0)
+
+    def test_buying_a_few_at_a_time_is_not_picked_up(self):
+        """在城裡一次買幾瓶，或練功時別人給一疊，都不是打怪撿到的，不能算成越打越多。"""
+        s = core.Supply()
+        left = self.hunt(s, 1500, 12, 36, 900)
+        for i in range(1, 121):  # 經驗值停著，每秒買 5 瓶
+            left += 5
+            s.feed(900 + i, left, exp_idle=i)
+        left = self.hunt(s, left, 12, 36, 60, start=1020)
+        left = self.hunt(s, left + 100, 12, 36, 60, start=1080)
+        self.assertEqual(s.count, left)
+        self.assertAlmostEqual(s.per_hour(), 200, delta=20)
+
     def test_need_for_planned_hours(self):
         s = core.Supply()
         self.assertIsNone(s.need(8))

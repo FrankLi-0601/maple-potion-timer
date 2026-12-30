@@ -13,7 +13,7 @@ import urllib.request
 
 import certifi
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 REPO = "FrankLi-0601/maple-potion-timer"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"

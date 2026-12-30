@@ -31,7 +31,7 @@ HOME = Path(os.environ.get("POTION_TIMER_HOME") or Path(os.environ["LOCALAPPDATA
 SETTINGS = HOME / "settings.json"
 SOUND = r"C:\Windows\Media\Alarm01.wav"
 SILENT = "POTION_TIMER_SILENT" in os.environ  # 測試用
-DEFAULTS = {"hours": 8, "alert": True, "topmost": True, "limits": {}, "rates": {}, "hidden": []}
+DEFAULTS = {"hours": 8, "alert": True, "topmost": True, "limits": {}, "net_rates": {}, "hidden": []}
 LIMIT = 100  # 預設剩幾個時提醒
 ICON = 44
 FONT = "Microsoft JhengHei UI"
@@ -131,9 +131,8 @@ class Watcher(threading.Thread):
 class Row:
     """視窗裡的一列：圖示、剩幾個、用量、還缺多少、剩幾個時提醒。"""
 
-    def __init__(self, app, line, key):
-        self.app, self.key = app, key
-        self.supply = core.Supply(app.settings["rates"].get(key))
+    def __init__(self, app, line, key, supply):
+        self.app, self.key, self.supply = app, key, supply
         self.photo = None
         f = self.frame = ttk.Frame(app.table)
         f.grid(row=line, column=0, sticky="w", pady=3)
@@ -165,39 +164,41 @@ class Row:
             return self.app.settings["limits"].get(self.key, LIMIT)
 
     def set_icon(self, bgr):
-        self.photo = to_photo(bgr)
-        self.icon.config(image=self.photo)
+        photo = to_photo(bgr)
+        self.icon.config(image=photo)
+        self.photo = photo  # 換上新的才能放掉舊的，反過來的話每次要多花 60 毫秒
 
     def refresh(self, now):
         s = self.supply
-        if s.count is None:
-            self.count.config(text="—", foreground=GRAY)
-            self.info.config(text="正在讀數字…", foreground=GRAY)
-            self.plan.config(text="")
-            return
         ago = now - s.last_read
         seen = ago < 10
         low = self.app.alert_var.get() and s.count <= self.threshold()
         self.count.config(text=f"{s.count:,}", foreground=RED if low else "" if seen else GRAY)
         rate = s.per_hour()
+        when = "" if s.hunted() >= 60 else "上次"
         if not seen:
             text = f"讀不到，這是{'剛才' if ago < 60 else ' ' + about(ago / 60) + '前'}的數字"
         elif rate is None:
             text = "練功 1 分鐘後算得出用量"
-        elif rate < 5:
-            text = "最近幾乎沒在用"
+        elif abs(rate) < 5:
+            text = "最近數量幾乎沒變"
+        elif rate < 0:
+            text = f"{when}撿的比用的多，每小時約多 {round(-rate, -1):,.0f}"
         else:
-            text = f"還能撐 {about(s.minutes_left())}（{'' if s.hunted() >= 60 else '上次'}每小時約 {round(rate, -1):,.0f}）"
+            text = f"還能撐 {about(s.minutes_left())}（{when}每小時約少 {round(rate, -1):,.0f}）"
         self.info.config(text=text, foreground="" if seen else GRAY)
 
         hours = self.app.hours()
-        if not hours or not rate or rate < 5:
+        if not hours or rate is None or abs(rate) < 5:
             self.plan.config(text="")
             return
         need = s.need(hours)
         short = need - s.count
-        self.plan.config(text=f"掛 {hours:g} 小時要 {need:,}，" + (f"還要補 {short:,}" if short > 0 else f"夠用，多 {-short:,}"),
-                         foreground=RED if short > 0 else "")
+        if rate < 0:
+            text = f"掛 {hours:g} 小時夠用，不用補"
+        else:
+            text = f"掛 {hours:g} 小時要 {need:,}，" + (f"還要補 {short:,}" if short > 0 else f"夠用，多 {-short:,}")
+        self.plan.config(text=text, foreground=RED if short > 0 else "")
 
     def message(self):
         minutes = self.supply.minutes_left()
@@ -261,11 +262,12 @@ class Popup:
 
 class App:
     def __init__(self):
-        self.settings = {**DEFAULTS, "limits": {}, "rates": {}, "hidden": [], **self.read_settings()}
+        self.settings = {**DEFAULTS, "limits": {}, "net_rates": {}, "hidden": [], **self.read_settings()}
         self.saved = json.dumps(self.settings)
+        self.settings.pop("rates", None)  # 1.0.2 以前記的用量沒有扣掉撿到的，不能用
         self.exp, self.popup = core.ExpWatch(), None
         self.rates_saved = time.monotonic()
-        self.rows, self.kinds = {}, {}
+        self.supplies, self.kinds, self.rows = {}, {}, {}  # 每一格的數量、是不是彈藥、列出來的那幾列
         self.order = [k for group in core.SLOTS for k in group]
 
         r = self.root = tk.Tk()
@@ -436,30 +438,36 @@ class App:
         now = res["time"]
         if res["state"] != "ok":
             self.exp.pause(now)
-            for row in self.rows.values():
-                row.supply.feed(now, None)
+            for supply in self.supplies.values():
+                supply.feed(now, None)
             return
         self.exp.feed(now, res["exp"])
-        for key, icon in res["icons"].items():
+        idle = self.exp.idle_seconds(now)
+        for key, value in res["slots"].items():
+            supply = self.supplies.setdefault(key, core.Supply(self.settings["net_rates"].get(key)))
+            supply.feed(now, value, idle)
+            if value is None:
+                continue
             ammo = self.kinds.setdefault(key, core.SlotKind()).feed(res["ammo"][key])
             if ammo or key in self.settings["hidden"]:
                 self.drop(key)
-            elif ammo is False:
+            elif ammo is False and supply.count is not None:  # 技能圖示偶爾會閃一下像數字，連續讀到才算
                 if key not in self.rows:
-                    self.rows[key] = Row(self, self.order.index(key), key)
-                self.rows[key].set_icon(icon)
-        for key, row in list(self.rows.items()):
-            row.supply.feed(now, res["slots"][key], self.exp.idle_seconds(now))
-            if row.supply.last_read is not None and now - row.supply.last_read > 60:
+                    self.rows[key] = Row(self, self.order.index(key), key, supply)
+                self.rows[key].set_icon(res["icons"][key])
+        for key, supply in list(self.supplies.items()):
+            if supply.last_read is not None and now - supply.last_read > 60:
                 self.drop(key)  # 看得到介面，只有這格一分鐘讀不到：道具移走了
                 self.kinds.pop(key, None)
+                del self.supplies[key]
 
     def show(self, res):
         now = res["time"]
         if res["state"] != "ok":
             text = STATES[res["state"]]
         elif self.exp.idle_seconds(now) <= core.Supply.MAX_IDLE:
-            text = "練功中"
+            early = any(60 <= r.supply.hunted() < 300 for r in self.rows.values())  # 撿到幾個很看運氣，剛開始會差很多
+            text = "練功中" + ("，滿 5 分鐘後數字比較準" if early else "")
         else:
             text = "看得到遊戲，經驗值沒在動，這段時間不算進用量"
         self.status.config(text=text)
@@ -486,7 +494,7 @@ class App:
         s.update(hours=self.hours(), alert=self.alert_var.get(), topmost=self.top_var.get())
         if closing or time.monotonic() - self.rates_saved > 300:  # 用量一直在變，5 分鐘存一次就好
             self.rates_saved = time.monotonic()
-            s["rates"] = {**s["rates"], **{
+            s["net_rates"] = {**s["net_rates"], **{
                 k: round(r.supply.per_hour()) for k, r in self.rows.items() if r.supply.hunted() >= 300}}
         text = json.dumps(s, ensure_ascii=False)
         if text != self.saved:

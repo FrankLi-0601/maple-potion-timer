@@ -63,6 +63,31 @@ class Window(unittest.TestCase):
         self.feed({A: 1940}, 1)
         self.assertRegex(row.plan["text"], r"夠用，多 1,2\d\d")
 
+    def test_more_picked_up_than_used(self):
+        """朋友回報的：藍水打怪掉的比喝的多，卻說還要補。"""
+        self.feed({A: 500, B: 500}, 601, use=-0.05)  # 每小時多 180 瓶
+        for row in (self.app.rows[A], self.app.rows[B]):
+            self.assertEqual(row.info["text"], "撿的比用的多，每小時約多 180")
+            self.assertEqual(row.plan["text"], "掛 8 小時夠用，不用補")
+        self.app.hours_var.set("0")
+        self.feed({A: 530, B: 530}, 1)
+        self.assertEqual(self.app.rows[A].plan["text"], "")
+
+    def test_says_so_while_the_numbers_are_still_rough(self):
+        for seconds, words in ((30, "練功中"), (90, "練功中，滿 5 分鐘後數字比較準"), (300, "練功中")):
+            self.feed({A: 2000}, seconds, use=0.1)
+            self.assertEqual(self.app.status["text"], words)
+
+    def test_old_usage_without_picked_up_is_forgotten(self):
+        """1.0.2 以前存下來的用量沒有扣掉撿到的，更新後不能拿來顯示。"""
+        self.app.quit()
+        app_module.SETTINGS.write_text('{"hours": 3, "limits": {"%s": 20}, "rates": {"%s": 1000}}' % (A, A), "utf-8")
+        self.app = app_module.App()
+        self.feed({A: 500}, 5)
+        self.assertEqual(self.app.rows[A].info["text"], "練功 1 分鐘後算得出用量")
+        self.assertEqual((self.app.hours(), self.app.rows[A].threshold()), (3, 20))  # 其他設定要留著
+        self.assertNotIn("rates", app_module.SETTINGS.read_text("utf-8").replace("net_rates", ""))
+
     def test_alert_and_switch(self):
         self.feed({A: 90}, 5)
         self.assertIsNotNone(self.app.popup)
@@ -85,6 +110,15 @@ class Window(unittest.TestCase):
         self.feed({A: 2000}, 5)
         self.feed({C: 2000}, 70)
         self.assertEqual(set(self.app.rows), {C})
+
+    def test_number_that_only_flashed_is_not_listed(self):
+        """技能圖示偶爾會閃一下像數字，不能一直多列一行。"""
+        for _ in range(3):
+            self.feed({A: 2000, B: 7}, 1)
+            self.feed({A: 2000}, 5)
+        self.assertEqual(set(self.app.rows), {A})
+        self.feed({A: 2000, B: 7}, 3)
+        self.assertEqual(set(self.app.rows), {A, B})
 
     def test_windows_keeps_waking_the_window(self):
         """不靠 Tk 自己的計時器，Windows 也要一直送訊息來叫醒視窗。"""

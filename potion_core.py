@@ -446,11 +446,14 @@ class SlotKind:
 # ---------------------------------------------------------------- 算用量
 
 class Supply:
-    """一種補給品的存量、用量，以及該不該提醒。"""
+    """一種補給品的存量、用量，以及該不該提醒。
+
+    用量是用掉的減掉打怪撿到的。撿的比用的多時是負的，表示越打越多。
+    """
 
     WINDOW = 600  # 用最近 10 分鐘的練功時間算用量
     MAX_IDLE = 15  # 經驗值停超過 15 秒就不是在練功
-    MAX_DROP = 5  # 兩次讀取之間，正常最多用掉 5 個，加上每隔一秒多 1 個。超過就是賣掉、丟掉或讀錯
+    MAX_STEP = 5  # 兩次讀取之間，正常最多差 5 個，加上每隔一秒多 1 個。超過就是補貨、賣掉、丟掉或讀錯
 
     def __init__(self, last_rate=None):
         self.count = None  # 最近一次確認的數量
@@ -458,7 +461,7 @@ class Supply:
         self.last_rate = last_rate  # 上次練功時的每小時用量，這次還沒算出來之前先用它
         self._pending = None
         self._seen = 0  # 新數字連續讀到幾次
-        self._log = deque()  # 練功中每次讀取的 (隔了幾秒, 用掉幾個)
+        self._log = deque()  # 練功中每次讀取的 (隔了幾秒, 少了幾個)，撿到就是負的
         self._hold = []  # 還不確定是不是在練功的，等經驗值再動才算進去
         self._acked = None  # 按下「知道了」時剩多少
 
@@ -470,9 +473,9 @@ class Supply:
         if value is None:
             self._pending = None
             return
-        normal = self.count is not None and 0 <= self.count - value <= self.MAX_DROP + now - self.last_read
-        if not normal:  # 補貨、賣掉、撿到，或是特效擋到讀錯：要連續幾次都讀到差不多的數字才採用
-            near = self._pending is not None and abs(value - self._pending) <= self.MAX_DROP
+        normal = self.count is not None and abs(self.count - value) <= self.MAX_STEP + now - self.last_read
+        if not normal:  # 補貨、賣掉，或是特效擋到讀錯：要連續幾次都讀到差不多的數字才採用
+            near = self._pending is not None and abs(value - self._pending) <= self.MAX_STEP
             self._seen = self._seen + 1 if near else 1
             self._pending = value
             if self._seen < (2 if self.count is None else 5):
@@ -493,20 +496,21 @@ class Supply:
         return sum(seconds for seconds, _ in self._log)
 
     def per_hour(self):
-        """練功時的每小時用量。這次練功不到 1 分鐘時用上次的，兩個都沒有就回傳 None。"""
+        """練功時每小時少幾個，越打越多時是負的。這次練功不到 1 分鐘時用上次的，兩個都沒有就回傳 None。"""
         seconds = self.hunted()
         if seconds < 60:
             return self.last_rate
         return sum(n for _, n in self._log) * 3600 / seconds
 
     def minutes_left(self):
+        """還能撐幾分鐘，不會用完或不知道用量時回傳 None。"""
         rate = self.per_hour()
-        return self.count * 60 / rate if rate else None
+        return self.count * 60 / rate if rate and rate > 0 else None
 
     def need(self, hours):
         """掛這麼多小時總共要幾個，不知道用量時回傳 None。"""
         rate = self.per_hour()
-        return None if rate is None else math.ceil(rate * hours)
+        return None if rate is None else max(0, math.ceil(rate * hours))
 
     def should_alert(self, threshold):
         if self.count is None:
