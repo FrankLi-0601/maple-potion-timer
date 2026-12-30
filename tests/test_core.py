@@ -1,0 +1,179 @@
+"""執行方式：在專案資料夾開終端機，輸入 py -m unittest discover tests"""
+import sys
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import potion_core as core  # noqa: E402
+
+
+class ReadNumber(unittest.TestCase):
+    def test_samples(self):
+        files = sorted((HERE / "samples").glob("*.png"))
+        self.assertGreater(len(files), 40)
+        for f in files:
+            width, answer, _ = f.stem.split("_", 2)
+            with self.subTest(f.name):
+                value = core.read_slot(cv2.imread(str(f)), int(width) / core.NATIVE_W)
+                self.assertEqual("none" if value is None else str(value), answer)
+
+
+class SupplyLogic(unittest.TestCase):
+    def feed(self, s, t, value):
+        """遊戲裡數字會停留好幾秒，所以每個數字餵五次。"""
+        for i in range(5):
+            s.feed(t + i * 0.1, value)
+
+    def test_sudden_jump_needs_more_proof(self):
+        s = core.Supply()
+        self.feed(s, 0, 526)
+        for t in (1, 2, 3):
+            s.feed(t, 52)
+        s.feed(4, 526)
+        self.assertEqual(s.count, 526)
+
+    def test_usage_and_time_left(self):
+        s = core.Supply()
+        for i in range(31):  # 5 分鐘用掉 30 瓶，等於每小時 360 瓶
+            self.feed(s, i * 10, 200 - i)
+        self.assertAlmostEqual(s.per_hour(), 360, delta=5)
+        self.assertAlmostEqual(s.minutes_left(), 170 / 6, delta=1)
+
+    def test_usage_only_counts_last_ten_minutes(self):
+        s = core.Supply()
+        for t in range(0, 601, 10):  # 前 10 分鐘每 10 秒一瓶，之後都沒用
+            self.feed(s, t, 500 - t // 10)
+        for t in range(610, 1301, 10):
+            self.feed(s, t, 440)
+        self.assertEqual(s.per_hour(), 0)
+        self.assertIsNone(s.minutes_left())
+
+    def test_usage_needs_a_minute_of_data(self):
+        s = core.Supply()
+        self.feed(s, 0, 200)
+        self.feed(s, 10, 199)
+        self.assertIsNone(s.per_hour())
+
+    def test_usage_continues_after_a_gap(self):
+        """遊戲縮到最小 5 分鐘再打開，這段時間用掉的也要算進用量。"""
+        s = core.Supply()
+        self.feed(s, 0, 500)
+        for t in range(1, 300):
+            s.feed(t, None)
+        s.feed(300, 470)
+        self.assertEqual(s.count, 470)
+        self.assertAlmostEqual(s.per_hour(), 360, delta=5)
+
+    def test_time_in_town_does_not_lower_usage(self):
+        """每練功 5 分鐘就回城 10 分鐘，用量要維持練功時的數字，不然會少算還缺多少。"""
+        s, t, left = core.Supply(), 0, 9000
+        for trip in range(5):
+            for i in range(1, 301):  # 練功：每 10 秒一瓶，經驗值每 5 秒動一次
+                t += 1
+                left -= i % 10 == 0
+                s.feed(t, left, exp_idle=i % 5)
+            for i in range(1, 601):  # 在城裡：經驗值一直停著，中間買 3,000 瓶
+                t += 1
+                left += 3000 if i == 300 else 0
+                s.feed(t, left, exp_idle=i)
+            with self.subTest(trip):
+                self.assertEqual(s.count, left)
+                self.assertAlmostEqual(s.per_hour(), 360, delta=5)
+
+    def test_need_for_planned_hours(self):
+        s = core.Supply()
+        self.assertIsNone(s.need(8))
+        for t in range(0, 601, 10):  # 每小時 360 瓶
+            self.feed(s, t, 500 - t // 10)
+        self.assertAlmostEqual(s.need(8), 2880, delta=40)
+        self.assertAlmostEqual(s.need(0.5), 180, delta=3)
+        self.assertEqual(s.need(0), 0)
+
+    def test_last_rate_is_used_until_there_is_new_data(self):
+        """在城裡剛打開時用上次的用量，開始練功 1 分鐘後換成這次的。"""
+        s = core.Supply(last_rate=1000)
+        self.assertEqual(s.need(8), 8000)
+        for t in range(0, 600):
+            s.feed(t, 500, exp_idle=float("inf"))
+        self.assertEqual(s.per_hour(), 1000)
+        for i in range(7):  # 每 10 秒一瓶，等於每小時 360 瓶
+            self.feed(s, 600 + i * 10, 500 - i)
+        self.assertAlmostEqual(s.per_hour(), 360, delta=15)  # 1 分鐘只有 6 瓶，差 1 秒就差 2%
+
+    def test_selling_a_stack_is_not_usage(self):
+        s = core.Supply()
+        self.feed(s, 0, 300)
+        self.feed(s, 60, 200)
+        self.feed(s, 120, 200)
+        self.assertEqual(s.count, 200)
+        self.assertEqual(s.per_hour(), 0)
+
+    def test_alert_ack_and_second_alert(self):
+        s = core.Supply()
+        self.feed(s, 0, 101)
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 1, 100)
+        self.assertTrue(s.should_alert(100))
+        s.ack()
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 2, 102)  # 撿到兩瓶又用掉，不要重複提醒
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 3, 99)
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 4, 25)  # 剩四分之一再提醒一次
+        self.assertTrue(s.should_alert(100))
+
+    def test_restock_rearms_alert(self):
+        s = core.Supply()
+        self.feed(s, 0, 90)
+        s.ack()
+        self.feed(s, 1, 500)
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 2, 100)
+        self.assertTrue(s.should_alert(100))
+
+    def test_zero_alerts_only_once(self):
+        s = core.Supply()
+        self.feed(s, 0, 0)
+        self.assertTrue(s.should_alert(100))
+        s.ack()
+        self.assertFalse(s.should_alert(100))
+
+
+class ExpLogic(unittest.TestCase):
+    def img(self, x):
+        im = np.zeros((20, 170, 3), np.uint8)
+        im[5:15, x:x + 6] = 255
+        return im
+
+    def test_idle_then_moves_again(self):
+        w = core.ExpWatch()
+        w.feed(0, self.img(10))
+        w.feed(170, self.img(10))
+        self.assertAlmostEqual(w.idle_minutes(180), 3)
+        w.feed(510, self.img(40))
+        self.assertAlmostEqual(w.idle_minutes(540), 0.5)
+
+    def test_idle_seconds(self):
+        w = core.ExpWatch()
+        w.feed(0, self.img(10))
+        w.feed(5, self.img(10))
+        self.assertEqual(w.idle_seconds(5), float("inf"))  # 剛打開、人在城裡
+        w.feed(6, self.img(20))
+        self.assertEqual(w.idle_seconds(6), 0)
+        w.pause(20)  # 縮到最小不算經驗值有動
+        self.assertEqual(w.idle_seconds(21), 15)
+
+    def test_time_without_a_picture_does_not_count(self):
+        w = core.ExpWatch()
+        w.feed(0, self.img(10))
+        w.pause(600)
+        self.assertLess(w.idle_minutes(610), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
