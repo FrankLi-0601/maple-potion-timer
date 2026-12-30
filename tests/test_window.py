@@ -1,4 +1,5 @@
 """視窗的行為：假造看到的畫面餵進去，不找真的遊戲，也不出聲。"""
+import ctypes
 import importlib.machinery
 import importlib.util
 import os
@@ -84,6 +85,13 @@ class Window(unittest.TestCase):
         self.feed({A: 2000}, 5)
         self.feed({C: 2000}, 70)
         self.assertEqual(set(self.app.rows), {C})
+
+    def test_windows_keeps_waking_the_window(self):
+        """不靠 Tk 自己的計時器，Windows 也要一直送訊息來叫醒視窗。"""
+        wait = ctypes.WinDLL("user32").MsgWaitForMultipleObjects
+        for _ in range(2):
+            self.app.root.update()
+            self.assertEqual(wait(0, None, False, 3000, 0x10), 0)  # 0x10 是只等計時器的訊息，3 秒內要等到
 
     def test_failed_update_check_is_retried_soon(self):
         answers, waits = [OSError("斷線"), {"version": "9.0.0"}], []

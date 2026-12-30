@@ -2,18 +2,21 @@
 
 只會檢查和提示，使用者按下去才下載，不會自己重開。
 """
+import functools
 import hashlib
 import json
 import os
+import ssl
 import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.0.1"
+import certifi
+
+VERSION = "1.0.2"
 REPO = "FrankLi-0601/maple-potion-timer"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"
-HEADERS = {"User-Agent": f"maple-potion-timer/{VERSION}"}
 
 
 def frozen():
@@ -25,9 +28,22 @@ def as_tuple(version):
     return tuple(int(x) for x in version.lstrip("vV").split("."))
 
 
+@functools.cache
+def _trust():
+    """Windows 的憑證清單是用到才下載的，比較新的電腦可能還認不得 GitHub，所以另外帶一份通用的。"""
+    trust = ssl.create_default_context()
+    trust.load_verify_locations(certifi.where())
+    return trust
+
+
+def _open(url, timeout):
+    ask = urllib.request.Request(url, headers={"User-Agent": f"maple-potion-timer/{VERSION}"})
+    return urllib.request.urlopen(ask, timeout=timeout, context=_trust())
+
+
 def check(api=API):
     """有新版時回傳 {version, url, size, sha256}，沒有就回傳 None。連不上網時會丟出例外。"""
-    with urllib.request.urlopen(urllib.request.Request(api, headers=HEADERS), timeout=10) as r:
+    with _open(api, 10) as r:
         latest = json.load(r)
     tag = latest["tag_name"]
     if as_tuple(tag) <= as_tuple(VERSION):
@@ -57,8 +73,7 @@ def install(info, on_progress, exe=None):
     new, old = exe + ".new", exe + ".old"
     try:
         done, digest = 0, hashlib.sha256()
-        with urllib.request.urlopen(urllib.request.Request(info["url"], headers=HEADERS), timeout=30) as r, \
-                open(new, "wb") as f:
+        with _open(info["url"], 30) as r, open(new, "wb") as f:
             while chunk := r.read(256 * 1024):
                 f.write(chunk)
                 digest.update(chunk)

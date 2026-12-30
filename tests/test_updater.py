@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import updater  # noqa: E402
@@ -58,6 +59,13 @@ class Update(unittest.TestCase):
         for tag in ("v" + updater.VERSION, "v0.9.9"):
             Server.tag = tag
             self.assertIsNone(updater.check(self.api))
+
+    def test_does_not_depend_on_the_list_of_windows(self):
+        """Windows 的憑證清單是空的時候，也要有自己帶的那一份。"""
+        updater._trust.cache_clear()
+        self.addCleanup(updater._trust.cache_clear)
+        with mock.patch.object(updater.ssl.SSLContext, "load_default_certs"):
+            self.assertGreater(len(updater._trust().get_ca_certs()), 100)
 
     def test_versions_compare_as_numbers(self):
         self.assertGreater(updater.as_tuple("v1.10.0"), updater.as_tuple("1.9.0"))

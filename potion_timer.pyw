@@ -74,6 +74,17 @@ def pointer_monitor():
     return r.left, r.top, r.right - r.left
 
 
+def wake_every_second(hwnd):
+    """請 Windows 每秒叫醒這個視窗一次。
+
+    視窗的畫面被別的程式用 PrintWindow 抓過之後，打包好的 exe 會一直睡到有新訊息才醒，
+    那段時間數字不會更新，藥水快用完也不會提醒。
+    """
+    set_timer = ctypes.WinDLL("user32").SetTimer
+    set_timer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    set_timer(hwnd, 1, 1000, None)
+
+
 def look_at(img):
     """看一張遊戲畫面。"""
     at = core.window_layout(img)
@@ -302,6 +313,7 @@ class App:
         if updater.frozen():
             updater.remove_old()
             threading.Thread(target=self.watch_updates, daemon=True).start()
+        wake_every_second(r.winfo_id())
         r.after(100, self.poll)
 
     @staticmethod
