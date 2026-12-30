@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -83,6 +84,21 @@ class Window(unittest.TestCase):
         self.feed({A: 2000}, 5)
         self.feed({C: 2000}, 70)
         self.assertEqual(set(self.app.rows), {C})
+
+    def test_failed_update_check_is_retried_soon(self):
+        answers, waits = [OSError("斷線"), {"version": "9.0.0"}], []
+
+        def check():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(app_module.updater, "check", check), \
+                mock.patch.object(app_module.time, "sleep", waits.append):
+            self.app.watch_updates()
+        self.assertEqual(waits, [app_module.RETRY])
+        self.assertEqual(self.app.news.get()[0], "found")
 
     def test_update_bar(self):
         self.assertFalse(self.app.update_bar.winfo_ismapped())

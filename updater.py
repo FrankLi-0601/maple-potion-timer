@@ -9,7 +9,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 REPO = "FrankLi-0601/maple-potion-timer"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"

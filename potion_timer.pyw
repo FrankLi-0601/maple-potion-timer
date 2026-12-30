@@ -36,7 +36,8 @@ LIMIT = 100  # 預設剩幾個時提醒
 ICON = 44
 FONT = "Microsoft JhengHei UI"
 RED, GRAY, GOLD = "#c62828", "#777777", "#fff3cd"
-CHECK_HOURS = 6  # 開著不關時，每隔幾小時看一次有沒有新版
+CHECK_AGAIN = 6 * 3600  # 開著不關時，每隔幾秒看一次有沒有新版
+RETRY = 300  # 檢查失敗（例如剛好斷線）時，幾秒後再試
 STATES = {
     "closed": "遊戲沒開",
     "minimized": "遊戲縮到最小了，看不到畫面",
@@ -314,14 +315,17 @@ class App:
 
     def watch_updates(self):
         while True:
+            wait = CHECK_AGAIN
             try:
                 info = updater.check()
-            except Exception:  # 沒有網路就算了，不影響使用
-                info = None
-            if info:
-                self.news.put(("found", info))
-                return
-            time.sleep(CHECK_HOURS * 3600)
+                if info:
+                    self.news.put(("found", info))
+                    return
+            except Exception as e:  # 不影響使用，記下來就好
+                wait = RETRY
+                HOME.mkdir(parents=True, exist_ok=True)
+                (HOME / "update-error.txt").write_text(f"{time.ctime()} {e!r}\n", "utf-8")
+            time.sleep(wait)
 
     def show_news(self, kind, value):
         bar = self.update_bar
