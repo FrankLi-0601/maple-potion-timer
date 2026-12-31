@@ -55,6 +55,16 @@ class Update(unittest.TestCase):
         updater.remove_old(str(self.exe))
         self.assertEqual([f.name for f in Path(self.folder.name).iterdir()], ["tool.exe"])
 
+    def test_puts_the_old_one_back(self):
+        """新版打不開（例如被防毒軟體刪掉）時，要有舊版可以用。"""
+        for gone in (False, True):
+            self.exe.write_bytes(b"old")
+            updater.install(updater.check(self.api), lambda _: None, str(self.exe))
+            if gone:
+                self.exe.unlink()
+            updater.put_back(str(self.exe))
+            self.assertEqual({f.name: f.read_bytes() for f in Path(self.folder.name).iterdir()}, {"tool.exe": b"old"})
+
     def test_same_or_older_version_is_ignored(self):
         for tag in ("v" + updater.VERSION, "v0.9.9"):
             Server.tag = tag

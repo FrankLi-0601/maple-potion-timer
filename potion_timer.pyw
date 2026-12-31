@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 import winsound
 from ctypes import wintypes
@@ -50,6 +51,47 @@ def about(minutes):
     return f"{minutes:.0f} 分鐘" if minutes < 90 else f"{minutes / 60:.1f} 小時"
 
 
+def write(path, text):
+    """寫檔案，成功才回傳 True。先寫在旁邊再換過去，寫到一半斷電也不會弄壞原本的。"""
+    new = path.with_name(path.name + ".new")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text(text, "utf-8")
+        os.replace(new, path)
+        return True
+    except OSError:  # 例如剛好被防毒軟體鎖住
+        return False
+
+
+def log_error(name="error.txt"):
+    """記下最近一次的錯誤，之後才查得出原因。"""
+    write(HOME / name, f"{time.ctime()} {updater.VERSION}\n{traceback.format_exc()}")
+
+
+def hush():
+    try:
+        winsound.PlaySound(None, winsound.SND_PURGE)
+    except RuntimeError:  # 沒有音效裝置
+        pass
+
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+mutex = None
+
+
+def claim():
+    """同時只能開一個。已經有別的開著時回傳 False。"""
+    global mutex
+    mutex = kernel32.CreateMutexW(None, False, "maple-potion-timer")
+    return ctypes.get_last_error() != 183
+
+
+def let_go():
+    kernel32.CloseHandle(mutex)
+
+
 def to_photo(bgr):
     k = ICON / max(bgr.shape[:2])
     big = cv2.resize(bgr, None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST)
@@ -87,7 +129,7 @@ def wake_every_second(hwnd):
 
 def look_at(img):
     """看一張遊戲畫面。"""
-    at = core.window_layout(img)
+    at = core.game_layout(img)
     slots = core.read_slots(img, at)
     if not core.interface_visible(img, at) and all(v is None for v in slots.values()):
         return {"state": "hidden"}
@@ -112,6 +154,7 @@ class Watcher(threading.Thread):
             try:
                 result = self.look()
             except Exception:  # 一次失敗不要讓整個工具停掉
+                log_error()
                 self.hwnd = None
                 result = {"state": "error"}
             result["time"] = started
@@ -235,7 +278,6 @@ class Popup:
                 picture.pack(side="left", padx=(0, 10))
                 tk.Label(line, text=text, bg="white", font=(FONT, 15), justify="left").pack(side="left")
         fresh = set(due) - set(self.items)
-        self.items = due
         if fresh:
             self.win.update_idletasks()
             left, top, width = pointer_monitor()
@@ -244,18 +286,19 @@ class Popup:
             self.win.lift()
             if self.rings == 0:
                 self.ring()
+        self.items = due  # 最後才記，中間出錯的話下次會再跳
 
     def ring(self):
         self.rings += 1
-        self.app.play()
         # 前 3 分鐘每 6 秒響一次，之後每分鐘一次
         self.timer = self.win.after(6000 if self.rings < 30 else 60000, self.ring)
+        self.app.play()
 
     def close(self):
         for _, _, done in self.items.values():
             done()
         self.win.after_cancel(self.timer)
-        winsound.PlaySound(None, winsound.SND_PURGE)
+        hush()
         self.win.destroy()
         self.app.popup = None
 
@@ -268,9 +311,11 @@ class App:
         self.exp, self.popup = core.ExpWatch(), None
         self.rates_saved = time.monotonic()
         self.supplies, self.kinds, self.rows = {}, {}, {}  # 每一格的數量、是不是彈藥、列出來的那幾列
+        self.missing = {}  # 看得到介面，但從什麼時候開始讀不到這一格
         self.order = [k for group in core.SLOTS for k in group]
 
         r = self.root = tk.Tk()
+        r.report_callback_exception = lambda *_: log_error()
         r.title(f"{TITLE} {updater.VERSION}")
         r.iconbitmap(default=str(core.ASSETS / "icon.ico"))
         r.resizable(False, False)
@@ -321,9 +366,10 @@ class App:
     @staticmethod
     def read_settings():
         try:
-            return json.loads(SETTINGS.read_text("utf-8"))
+            saved = json.loads(SETTINGS.read_text("utf-8"))
         except (OSError, ValueError):
-            return {}
+            saved = None
+        return saved if isinstance(saved, dict) else {}
 
     # ------------------------------------------------------------ 更新
 
@@ -335,10 +381,9 @@ class App:
                 if info:
                     self.news.put(("found", info))
                     return
-            except Exception as e:  # 不影響使用，記下來就好
+            except Exception:  # 不影響使用，記下來就好
                 wait = RETRY
-                HOME.mkdir(parents=True, exist_ok=True)
-                (HOME / "update-error.txt").write_text(f"{time.ctime()} {e!r}\n", "utf-8")
+                log_error("update-error.txt")
             time.sleep(wait)
 
     def show_news(self, kind, value):
@@ -353,7 +398,7 @@ class App:
             bar.config(text=f"更新失敗（{value}）。按這裡打開下載頁，自己下載新版", cursor="hand2")
             bar.bind("<Button-1>", lambda _: webbrowser.open(updater.PAGE))
         elif kind == "ready":
-            self.quit(then=value)
+            self.restart(value)
 
     def start_update(self, info):
         self.update_bar.unbind("<Button-1>")  # 下載中不要重複按
@@ -366,6 +411,19 @@ class App:
                 self.news.put(("failed", str(e) or type(e).__name__))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def restart(self, exe):
+        """改開更新好的 exe。開不起來（例如被防毒軟體擋住）就把舊版放回去，這個視窗繼續用。"""
+        self.save(closing=True)  # 新版一打開就會讀
+        let_go()  # 不放掉的話，新版會以為已經開著了
+        try:
+            updater.launch(exe)
+        except OSError as e:
+            updater.put_back(exe)
+            claim()
+            self.show_news("failed", e.strerror or type(e).__name__)
+        else:
+            self.quit()
 
     # ------------------------------------------------------------ 按鈕
 
@@ -412,10 +470,10 @@ class App:
     # ------------------------------------------------------------ 每秒更新
 
     def poll(self):
+        self.root.after(200, self.poll)  # 先排好下一次，這次就算出錯，視窗也不會從此停住
         while not self.news.empty():
-            kind, value = self.news.get()
-            self.show_news(kind, value)
-            if kind == "ready":  # 視窗已經關掉了
+            self.show_news(*self.news.get())
+            if self.watcher.stop.is_set():  # 換成新版了，這個視窗已經關掉
                 return
         result = None
         while not self.results.empty():
@@ -428,26 +486,36 @@ class App:
         r = self.root  # 內容變多時剛好在拖視窗，Windows 會把大小改回去，內容就被切掉
         if (r.winfo_width(), r.winfo_height()) != (r.winfo_reqwidth(), r.winfo_reqheight()):
             r.geometry("")
-        r.after(200, self.poll)
 
     def drop(self, key):
         if key in self.rows:
             self.rows.pop(key).frame.destroy()
 
+    def forget(self, key):
+        """道具移走了。"""
+        self.drop(key)
+        self.supplies.pop(key, None)
+        self.kinds.pop(key, None)
+
     def take(self, res):
         now = res["time"]
         if res["state"] != "ok":
-            self.exp.pause(now)
+            self.missing.clear()  # 看不到畫面的時間不算
             for supply in self.supplies.values():
                 supply.feed(now, None)
             return
         self.exp.feed(now, res["exp"])
         idle = self.exp.idle_seconds(now)
         for key, value in res["slots"].items():
+            if value is None:
+                if now - self.missing.setdefault(key, now) > core.Supply.LOST:
+                    self.forget(key)
+                elif key in self.supplies:
+                    self.supplies[key].feed(now, None)
+                continue
+            self.missing.pop(key, None)
             supply = self.supplies.setdefault(key, core.Supply(self.settings["net_rates"].get(key)))
             supply.feed(now, value, idle)
-            if value is None:
-                continue
             ammo = self.kinds.setdefault(key, core.SlotKind()).feed(res["ammo"][key])
             if ammo or key in self.settings["hidden"]:
                 self.drop(key)
@@ -455,11 +523,6 @@ class App:
                 if key not in self.rows:
                     self.rows[key] = Row(self, self.order.index(key), key, supply)
                 self.rows[key].set_icon(res["icons"][key])
-        for key, supply in list(self.supplies.items()):
-            if supply.last_read is not None and now - supply.last_read > 60:
-                self.drop(key)  # 看得到介面，只有這格一分鐘讀不到：道具移走了
-                self.kinds.pop(key, None)
-                del self.supplies[key]
 
     def show(self, res):
         now = res["time"]
@@ -497,28 +560,18 @@ class App:
             s["net_rates"] = {**s["net_rates"], **{
                 k: round(r.supply.per_hour()) for k, r in self.rows.items() if r.supply.hunted() >= 300}}
         text = json.dumps(s, ensure_ascii=False)
-        if text != self.saved:
-            HOME.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(text, "utf-8")
+        if text != self.saved and write(SETTINGS, text):  # 寫不進去就下次再試
             self.saved = text
 
-    def quit(self, then=None):
-        """then 是更新後的 exe，關掉這個再開新的。"""
+    def quit(self):
         self.save(closing=True)
         self.watcher.stop.set()
-        winsound.PlaySound(None, winsound.SND_PURGE)
+        hush()
         self.root.destroy()
-        if then:
-            kernel32.CloseHandle(mutex)  # 不放掉的話，新版會以為已經開著了
-            updater.launch(then)
 
 
 if __name__ == "__main__":
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    mutex = kernel32.CreateMutexW(None, False, "maple-potion-timer")
-    if ctypes.get_last_error() == 183:
+    if not claim():
         tk.Tk().withdraw()
         messagebox.showinfo(TITLE, f"{TITLE}已經開著了。")
     else:

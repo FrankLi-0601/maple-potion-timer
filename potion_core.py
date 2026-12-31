@@ -46,25 +46,29 @@ class Layout(NamedTuple):
 
     left: float  # 畫布左上角
     top: float
-    scale: float  # 一個原始像素放大成幾個螢幕像素
+    sx: float  # 一個原始像素放大成幾個螢幕像素。畫面被拉長時，左右和上下不同
+    sy: float
 
 
-def window_layout(img):
+def window_layout(img, ratio=None):
     """介面的位置。
 
     視窗常常不是剛好 16:9。介面照比較短的那邊縮放，左右置中，貼齊底部。只差 1% 也不能當成 16:9，
     不然左右會偏掉好幾個原始像素，數字就被切到。
+
+    ratio 是遊戲原本畫的寬高比，畫面被拉成別的形狀時才要給。
     """
     h, w = img.shape[:2]
-    u = min(w / NATIVE_W, h / NATIVE_H)
-    return Layout((w - NATIVE_W * u) / 2, h - NATIVE_H * u, u)
+    wide = h * ratio if ratio else w  # 還沒被拉長時有多寬
+    u, k = min(wide / NATIVE_W, h / NATIVE_H), w / wide
+    return Layout((wide - NATIVE_W * u) / 2 * k, h - NATIVE_H * u, u * k, u)
 
 
 def crop(img, box, at=None):
     """切出一塊介面。"""
     at = at or window_layout(img)
-    x0, x1 = (round(at.left + x * NATIVE_W * at.scale) for x in box[0::2])
-    y0, y1 = (round(at.top + y * NATIVE_H * at.scale) for y in box[1::2])
+    x0, x1 = (round(at.left + x * NATIVE_W * at.sx) for x in box[0::2])
+    y0, y1 = (round(at.top + y * NATIVE_H * at.sy) for y in box[1::2])
     return img[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
 
 
@@ -87,9 +91,64 @@ def interface_visible(img, at=None):
         return False
     # 底下可能剛好切到畫面邊緣，所以照實際切到的大小縮回原始大小
     at = at or window_layout(img)
-    small = cv2.resize(roi, (max(w, round(roi.shape[1] / at.scale)), max(h, round(roi.shape[0] / at.scale))),
+    small = cv2.resize(roi, (max(w, round(roi.shape[1] / at.sx)), max(h, round(roi.shape[0] / at.sy))),
                        interpolation=cv2.INTER_AREA)
     return float(cv2.matchTemplate(small, BAR, cv2.TM_CCOEFF_NORMED).max()) >= MIN_BAR
+
+
+SURE_BAR = 0.93  # 按鈕剛好在該在的位置時最低 0.94。左右差 0.5% 是 0.91，差 0.7% 是 0.87，數字就會讀錯
+RATIOS = np.geomspace(1.5, 2.6, 111)  # 遊戲原本可能的寬高比，到 21:9 的螢幕為止，每個差 0.5%
+_bent = (None, None)  # 上次被拉長時的 (畫面大小, 原本的寬高比)。一直用同一個，讀到的東西才不會抖
+
+
+def _pattern(part):
+    """去掉亮度，只留花紋。兩塊相乘再加起來就是有多像，和 TM_CCOEFF_NORMED 一樣，但比較快。"""
+    part = cv2.subtract(part, cv2.mean(part), dtype=cv2.CV_32F)
+    return part / max(cv2.norm(part), 1e-3)
+
+
+BAR_PATTERN = _pattern(BAR)
+
+
+def bar_fit(img, at, fine=3):
+    """四個按鈕剛好在 at 說的位置時有多像。interface_visible 會在附近找，這裡不會，所以歪一點就看得出來。"""
+    h, w = BAR.shape[:2]
+    ax, ay = at.sx / fine, at.sy / fine
+    move = np.float32([[ax, 0, at.left + BAR_BOX[0] * NATIVE_W * at.sx + (ax - 1) / 2],
+                       [0, ay, at.top + BAR_BOX[1] * NATIVE_H * at.sy + (ay - 1) / 2]])
+    part = cv2.warpAffine(img, move, (w * fine, h * fine), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
+    if fine > 1:
+        part = cv2.resize(part, (w, h), interpolation=cv2.INTER_AREA)
+    return float(np.vdot(_pattern(part), BAR_PATTERN))
+
+
+def game_layout(img):
+    """介面的位置，畫面被 Windows 拉長時也找得到。
+
+    螢幕關掉再打開、改解析度時，Windows 會改遊戲視窗的大小。遊戲有時沒有跟著重畫，只是把原本的畫面拉成
+    新的形狀，這時照平常的位置去讀，會讀不到，或把 2545 讀成 254。所以按鈕不在該在的位置時，就找出原本的寬高比。
+    """
+    global _bent
+    at = window_layout(img)
+    plain = bar_fit(img, at)
+    if plain >= SURE_BAR:
+        return at
+    size, ratio = _bent
+    if size == img.shape[:2]:
+        old = window_layout(img, ratio)
+        score = bar_fit(img, old)
+        if score >= SURE_BAR:
+            return old
+    else:
+        old, score = at, plain
+    best, ratio = max((bar_fit(img, window_layout(img, r), 1), r) for r in RATIOS)
+    if best >= 0.8:
+        best, ratio = max((bar_fit(img, window_layout(img, r)), r) for r in ratio * np.linspace(0.996, 1.004, 17))
+    if best >= SURE_BAR:
+        _bent = (img.shape[:2], ratio)
+        return window_layout(img, ratio)
+    return old if score > plain + 0.03 else at  # 按鈕被擋住一部分時，用上次的
 
 
 # ---------------------------------------------------------------- 抓畫面
@@ -355,16 +414,16 @@ def read_blurred_number(hits):
     return int(text)
 
 
-def read_slot(part, scale):
+def read_slot(part, sx, sy):
     """讀一格的數字。
 
     逐點比對遇到糊掉的字會跳過去，把 1095 讀成 1，所以只有在前後都沒有像數字的東西時才相信它。
     """
-    hits = soft_hits(part, scale, scale)
+    hits = soft_hits(part, sx, sy)
     value = read_blurred_number(hits)
-    if value is not None or scale < STRICT_SCALE:
+    if value is not None or sx < STRICT_SCALE:
         return value
-    value, left, right = read_number(part, scale)
+    value, left, right = read_number(part, sx)
     if value is None or left > FIRST_DIGIT_MAX:
         return None
     if any(-0.75 <= hit[3] - right <= MAX_GAP or -0.75 <= left - hit[4] <= MAX_GAP for hit in hits):
@@ -375,7 +434,7 @@ def read_slot(part, scale):
 def read_slots(img, at=None):
     """讀完所有快捷欄，回傳 {格子: 數字或 None}。"""
     at = at or window_layout(img)
-    return {key: read_slot(crop(img, box, at), at.scale) for key, (_, box) in slot_boxes().items()}
+    return {key: read_slot(crop(img, box, at), at.sx, at.sy) for key, (_, box) in slot_boxes().items()}
 
 
 # ---------------------------------------------------------------- 認出箭、飛鏢和子彈
@@ -418,9 +477,9 @@ def ammo_diff(img, name, at=None):
     box = slot_boxes()[name][0]
     best = math.inf
     for shift_y in (-0.2, 0.1):
-        rows = at.top + (box[1] * NATIVE_H + np.arange(*SEEN) + 0.5 + shift_y) * at.scale
+        rows = at.top + (box[1] * NATIVE_H + np.arange(*SEEN) + 0.5 + shift_y) * at.sy
         for shift_x in (-0.2, 0.1):
-            cols = at.left + (box[0] * NATIVE_W + np.arange(1, CELL - 1) + 0.5 + shift_x) * at.scale
+            cols = at.left + (box[0] * NATIVE_W + np.arange(1, CELL - 1) + 0.5 + shift_x) * at.sx
             seen = img[np.ix_(np.clip(rows.astype(int), 0, img.shape[0] - 1),
                               np.clip(cols.astype(int), 0, img.shape[1] - 1))].reshape(-1, 3).astype(np.float32)
             best = min(best, min(float(np.abs(seen[spot] - color).mean()) for spot, color in AMMO))
@@ -452,8 +511,9 @@ class Supply:
     """
 
     WINDOW = 600  # 用最近 10 分鐘的練功時間算用量
-    MAX_IDLE = 15  # 經驗值停超過 15 秒就不是在練功
+    MAX_IDLE = 30  # 經驗值停超過 30 秒就不是在練功。怪很硬時，20 幾秒才打死一隻
     MAX_STEP = 5  # 兩次讀取之間，正常最多差 5 個，加上每隔一秒多 1 個。超過就是補貨、賣掉、丟掉或讀錯
+    LOST = 60  # 一分鐘沒讀到：道具移走了，或很久沒看到畫面
 
     def __init__(self, last_rate=None):
         self.count = None  # 最近一次確認的數量
@@ -463,6 +523,7 @@ class Supply:
         self._seen = 0  # 新數字連續讀到幾次
         self._log = deque()  # 練功中每次讀取的 (隔了幾秒, 少了幾個)，撿到就是負的
         self._hold = []  # 還不確定是不是在練功的，等經驗值再動才算進去
+        self._due = False  # 正在提醒
         self._acked = None  # 按下「知道了」時剩多少
 
     def feed(self, now, value, exp_idle=0):
@@ -473,21 +534,29 @@ class Supply:
         if value is None:
             self._pending = None
             return
-        normal = self.count is not None and abs(self.count - value) <= self.MAX_STEP + now - self.last_read
-        if not normal:  # 補貨、賣掉，或是特效擋到讀錯：要連續幾次都讀到差不多的數字才採用
+        first = self.count is None
+        gap = 0 if first else now - self.last_read
+        if first or abs(self.count - value) > self.MAX_STEP + min(gap, self.LOST):
+            # 補貨、賣掉，或是特效擋到讀錯：要連續幾次都讀到差不多的數字才採用
             near = self._pending is not None and abs(value - self._pending) <= self.MAX_STEP
             self._seen = self._seen + 1 if near else 1
             self._pending = value
-            if self._seen < (2 if self.count is None else 5):
+            if self._seen < (3 if first else 5):
                 return
-        if normal:
-            self._hold.append((now - self.last_read, self.count - value))
-        if normal and exp_idle == 0:  # 經驗值剛剛動了，所以到這一刻為止都在練功
-            self._log.extend(self._hold)
-            while self.hunted() - self._log[0][0] >= self.WINDOW:
-                self._log.popleft()
-        if not normal or exp_idle == 0 or exp_idle > self.MAX_IDLE:
             self._hold.clear()
+            if not first:  # 也可能是換成別種藥水，所以之前的用量當成「上次的」，重新算
+                self.last_rate = self.per_hour()
+                self._log.clear()
+        elif gap > self.LOST:  # 中間有沒有在練功不知道，不算
+            self._hold.clear()
+        else:
+            self._hold.append((gap, self.count - value))
+            if exp_idle == 0:  # 經驗值剛剛動了，所以到這一刻為止都在練功
+                self._log.extend(self._hold)
+                while self.hunted() - self._log[0][0] >= self.WINDOW:
+                    self._log.popleft()
+            if exp_idle == 0 or exp_idle > self.MAX_IDLE:
+                self._hold.clear()
         self._pending = None
         self.count, self.last_read = value, now
 
@@ -513,16 +582,18 @@ class Supply:
         return None if rate is None else max(0, math.ceil(rate * hours))
 
     def should_alert(self, threshold):
+        """要不要提醒。開始提醒後，撿到一兩瓶不會停，按「知道了」或真的補貨才停。"""
         if self.count is None:
             return False
-        if self.count > threshold:
-            if self.count > threshold + 10:  # 真的補貨了才重新計算，撿到一兩瓶不算
-                self._acked = None
-            return False
-        return self._acked is None or (self._acked > 0 and self.count <= self._acked // 4)
+        if self.count > threshold + 10:
+            self._due, self._acked = False, None
+        elif self.count <= threshold and (self._acked is None or (self._acked > 0 and self.count <= self._acked // 4)):
+            self._due = True
+        return self._due
 
     def ack(self):
-        self._acked = self.count
+        if self._due:  # 補貨後提醒自己關掉時，不算按過「知道了」
+            self._due, self._acked = False, self.count
 
 
 class ExpWatch:
@@ -530,24 +601,15 @@ class ExpWatch:
 
     def __init__(self):
         self._img = None
-        self._changed = None  # 從什麼時候開始算停住
         self._moved = None  # 上次真的看到經驗值變動的時間
 
     def feed(self, now, img):
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.int16)
-        if self._img is None or gray.shape != self._img.shape or (np.abs(gray - self._img) > 40).sum() >= 8:
-            if self._img is not None:
-                self._moved = now
-            self._img, self._changed = gray, now
+        if self._img is None or gray.shape != self._img.shape:  # 剛打開，或視窗大小變了，看不出有沒有動
+            self._img = gray
+        elif (np.abs(gray - self._img) > 40).sum() >= 8:
+            self._img, self._moved = gray, now
 
     def idle_seconds(self, now):
         """經驗值停了幾秒，剛變動時是 0。打開工具後還沒看過它動，就當作停很久了。"""
         return math.inf if self._moved is None else now - self._moved
-
-    def pause(self, now):
-        """看不到畫面的時間不算。"""
-        if self._changed is not None:
-            self._changed = now
-
-    def idle_minutes(self, now):
-        return 0.0 if self._changed is None else (now - self._changed) / 60

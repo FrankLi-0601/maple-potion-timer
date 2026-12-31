@@ -13,7 +13,7 @@ import urllib.request
 
 import certifi
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 REPO = "FrankLi-0601/maple-potion-timer"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"
@@ -95,6 +95,14 @@ def install(info, on_progress, exe=None):
             pass
         raise
     return exe
+
+
+def put_back(exe):
+    """新版打不開時，把舊版放回原位。"""
+    try:
+        os.replace(exe + ".old", exe)
+    except OSError:
+        pass
 
 
 def launch(exe):

@@ -19,8 +19,10 @@ app_module = importlib.util.module_from_spec(importlib.util.spec_from_loader("po
 loader.exec_module(app_module)
 app_module.Watcher.run = lambda self: None  # 不看真的遊戲
 
+import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+ERRORS = app_module.HOME / "error.txt"
 A, B, C = "上排第 2 格", "上排第 3 格", "下排第 1 格"
 ICON = np.zeros((60, 60, 3), np.uint8)
 
@@ -32,7 +34,17 @@ class Window(unittest.TestCase):
         self.now = time.monotonic()
 
     def tearDown(self):
-        self.app.quit()
+        if not self.app.watcher.stop.is_set():
+            self.app.quit()
+        self.assertEqual(ERRORS.read_text("utf-8") if ERRORS.exists() else "", "")
+
+    def wait(self, done):
+        """照平常那樣讓視窗自己跑，最多等 3 秒。"""
+        end = time.monotonic() + 3
+        while not done() and time.monotonic() < end:
+            self.app.root.update()
+            time.sleep(0.02)
+        self.assertTrue(done())
 
     def feed(self, values, seconds=1, use=0, ammo=(), moving=True):
         for i in range(seconds):
@@ -96,6 +108,111 @@ class Window(unittest.TestCase):
         self.feed({A: 90}, 2)
         self.assertIsNone(self.app.popup)
 
+    def test_alert_does_not_close_itself(self):
+        """剛好撿到一瓶時，提醒不能自己關掉。補貨了才會自己關，下次快用完還要再說。"""
+        self.feed({A: 100}, 3)
+        self.feed({A: 101}, 2)
+        self.assertIsNotNone(self.app.popup)
+        self.feed({A: 3000}, 6)
+        self.assertIsNone(self.app.popup)
+        self.feed({A: 95}, 6)
+        self.app.popup.close()
+        self.feed({A: 94}, 3)
+        self.assertIsNone(self.app.popup)
+
+    def test_alert_that_could_not_be_shown(self):
+        """跳提醒時剛好出錯，下一次要再跳，不能就這樣沒有聲音。"""
+        with mock.patch.object(app_module, "pointer_monitor", side_effect=OSError), self.assertRaises(OSError):
+            self.feed({A: 90}, 3)
+        self.feed({A: 90}, 1)
+        self.assertTrue(self.app.popup.win.winfo_viewable())
+        self.assertEqual(self.app.popup.rings, 1)
+
+    def test_goes_on_after_an_error(self):
+        """存檔時剛好被鎖住，或哪裡出錯一次，視窗都不能就這樣停住。"""
+        saved = lambda: app_module.json.loads(app_module.SETTINGS.read_text("utf-8")).get("hours") if app_module.SETTINGS.exists() else None
+        self.app.hours_var.set("3")
+        with mock.patch.object(app_module.os, "replace", side_effect=PermissionError("被鎖住了")):
+            self.app.results.put({"state": "closed", "time": self.now})
+            self.wait(self.app.results.empty)
+            self.assertIsNone(saved())
+        self.app.results.put({"state": "closed", "time": self.now})
+        self.wait(lambda: saved() == 3)
+        with mock.patch.object(self.app, "show", side_effect=ValueError("故意弄壞")):
+            self.app.results.put({"state": "closed", "time": self.now})
+            self.wait(self.app.results.empty)
+        self.assertIn("故意弄壞", ERRORS.read_text("utf-8"))
+        ERRORS.unlink()
+        self.app.results.put({"state": "minimized", "time": self.now})
+        self.wait(lambda: self.app.status["text"] == app_module.STATES["minimized"])
+
+    def test_closes_even_if_settings_cannot_be_saved(self):
+        self.app.hours_var.set("3")
+        with mock.patch.object(app_module.os, "replace", side_effect=PermissionError("被鎖住了")):
+            self.app.quit()
+        self.assertTrue(self.app.watcher.stop.is_set())
+
+    def test_hidden_for_a_while(self):
+        """遊戲縮到最小一陣子再打開，第一眼剛好沒讀到，那一列和算好的用量都要留著。"""
+        self.feed({A: 2000}, 400, use=0.1)
+        rate = self.app.supplies[A].per_hour()
+        for _ in range(100):
+            self.now += 1
+            self.app.take({"state": "minimized", "time": self.now})
+        self.feed({}, 1)
+        self.assertEqual(set(self.app.rows), {A})
+        self.feed({A: 1950}, 3)
+        self.assertEqual(self.app.supplies[A].count, 1950)
+        self.assertAlmostEqual(self.app.supplies[A].per_hour(), rate, delta=3)
+
+    def test_broken_settings(self):
+        """設定檔壞掉也要打得開，用預設的。"""
+        for text in ("null", "[1]", "", '{"hours": 3, "lim'):
+            self.app.quit()
+            app_module.SETTINGS.write_text(text, "utf-8")
+            self.app = app_module.App()
+            self.assertEqual(self.app.hours(), 8)
+
+    def test_power_cut_while_saving(self):
+        """存到一半斷電，原本的設定不能跟著不見。"""
+        self.app.hours_var.set("5")
+        self.app.save()
+        with mock.patch.object(app_module.os, "replace", side_effect=OSError("斷電")):
+            self.app.hours_var.set("6")
+            self.app.save()
+        self.assertEqual(self.app.read_settings()["hours"], 5)
+
+    def test_new_version_does_not_open(self):
+        """新版被防毒軟體擋住：視窗要留著、說明原因，舊版要放回原位。"""
+        exe = Path(FOLDER.name) / "tool.exe"
+        exe.write_bytes(b"new")
+        Path(f"{exe}.old").write_bytes(b"old")
+        with mock.patch.object(app_module.updater, "launch", side_effect=PermissionError(13, "存取被拒")), \
+                mock.patch.object(app_module, "claim") as claim:
+            self.app.show_news("found", {"version": "9.0.0"})
+            self.app.news.put(("ready", str(exe)))
+            self.wait(lambda: "更新失敗（存取被拒）" in self.app.update_bar["text"])
+        self.assertTrue(self.app.update_bar.winfo_ismapped())
+        self.assertEqual(exe.read_bytes(), b"old")
+        claim.assert_called_once()
+
+    def test_new_version_opens(self):
+        with mock.patch.object(app_module.updater, "launch") as launch:
+            self.app.news.put(("ready", "tool.exe"))
+            end = time.monotonic() + 3
+            while not self.app.watcher.stop.is_set() and time.monotonic() < end:
+                self.app.root.update()
+                time.sleep(0.02)
+        launch.assert_called_once_with("tool.exe")
+        self.assertTrue(self.app.watcher.stop.is_set())
+
+    def test_stretched_picture(self):
+        """畫面被拉長時，工具要用找到的位置去讀。"""
+        img = cv2.imdecode(np.fromfile(HERE / "frames" / "pc.png", np.uint8), cv2.IMREAD_COLOR)
+        seen = app_module.look_at(cv2.resize(img, (round(1361 * img.shape[1] / img.shape[0] * 1.035), 1361)))
+        self.assertEqual({k: v for k, v in seen["slots"].items() if v is not None}, {A: 2545, B: 1095})
+        self.assertEqual(seen["ammo"], {A: False, B: False})
+
     def test_hide_and_show_again(self):
         self.feed({A: 2000, B: 1500}, 5)
         self.app.hide(A)
@@ -114,7 +231,7 @@ class Window(unittest.TestCase):
     def test_number_that_only_flashed_is_not_listed(self):
         """技能圖示偶爾會閃一下像數字，不能一直多列一行。"""
         for _ in range(3):
-            self.feed({A: 2000, B: 7}, 1)
+            self.feed({A: 2000, B: 7}, 2)
             self.feed({A: 2000}, 5)
         self.assertEqual(set(self.app.rows), {A})
         self.feed({A: 2000, B: 7}, 3)

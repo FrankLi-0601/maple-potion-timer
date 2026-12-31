@@ -10,6 +10,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import potion_core as core  # noqa: E402
 
+NEVER = 10 ** 9
+
 
 class ReadNumber(unittest.TestCase):
     def test_samples(self):
@@ -18,7 +20,7 @@ class ReadNumber(unittest.TestCase):
         for f in files:
             width, answer, _ = f.stem.split("_", 2)
             with self.subTest(f.name):
-                value = core.read_slot(cv2.imread(str(f)), int(width) / core.NATIVE_W)
+                value = core.read_slot(cv2.imread(str(f)), *[int(width) / core.NATIVE_W] * 2)
                 self.assertEqual("none" if value is None else str(value), answer)
 
 
@@ -58,15 +60,45 @@ class SupplyLogic(unittest.TestCase):
         self.feed(s, 10, 199)
         self.assertIsNone(s.per_hour())
 
-    def test_usage_continues_after_a_gap(self):
-        """遊戲縮到最小 5 分鐘再打開，這段時間用掉的也要算進用量。"""
+    def test_time_without_a_picture_is_not_usage(self):
+        """遊戲縮到最小或關掉一陣子，中間有沒有在練功、有沒有買都不知道，不能算進用量。"""
+        for seconds, more in ((100, 40), (300, -30), (28800, 0), (28800, 900)):
+            with self.subTest((seconds, more)):
+                s = core.Supply()
+                left = self.hunt(s, 3000, 10, NEVER, 900)  # 每小時 360 瓶
+                s.feed(901, None)
+                for i in range(6):  # 再看到時，經驗值和之前不一樣
+                    s.feed(900 + seconds + i, left + more, exp_idle=i)
+                self.assertEqual(s.count, left + more)
+                self.assertAlmostEqual(s.per_hour(), 360, delta=15)
+
+    def test_one_misread_after_a_long_gap(self):
+        """隔很久才又看到時，也不能只讀到一次就相信。"""
         s = core.Supply()
-        self.feed(s, 0, 500)
-        for t in range(1, 300):
-            s.feed(t, None)
-        s.feed(300, 470)
-        self.assertEqual(s.count, 470)
-        self.assertAlmostEqual(s.per_hour(), 360, delta=5)
+        self.feed(s, 0, 2945)
+        s.feed(28800, 294)
+        self.assertEqual(s.count, 2945)
+        s.feed(28801, 2940)
+        self.assertEqual(s.count, 2940)
+
+    def test_changed_potion_starts_over(self):
+        """同一格換成別種藥水：舊的用量只能當「上次的」，練功 1 分鐘後就要是新藥水自己的。"""
+        s = core.Supply()
+        self.hunt(s, 3000, 4, NEVER, 900)  # 每小時 900 瓶
+        left = self.hunt(s, 500, 20, NEVER, 50, start=900)  # 換成每小時 180 瓶的
+        self.assertLess(s.hunted(), 60)
+        self.assertAlmostEqual(s.per_hour(), 900, delta=30)
+        self.hunt(s, left, 20, NEVER, 300, start=950)
+        self.assertAlmostEqual(s.per_hour(), 180, delta=30)
+
+    def test_monsters_that_take_long(self):
+        """怪很硬，20 幾秒才打死一隻，也是在練功。"""
+        s, left = core.Supply(), 3000
+        for t in range(1, 301):
+            left -= t % 10 == 0
+            s.feed(t, left, exp_idle=t % 25)
+        self.assertGreater(s.hunted(), 250)
+        self.assertAlmostEqual(s.per_hour(), 360, delta=20)
 
     def test_time_in_town_does_not_lower_usage(self):
         """每練功 5 分鐘就回城 10 分鐘，用量要維持練功時的數字，不然會少算還缺多少。"""
@@ -162,9 +194,38 @@ class SupplyLogic(unittest.TestCase):
         self.feed(s, 4, 25)  # 剩四分之一再提醒一次
         self.assertTrue(s.should_alert(100))
 
+    def test_alert_stays_when_one_is_picked_up(self):
+        """提醒時剛好撿到一瓶：不能自己停掉，之後也不能就不說了。"""
+        s = core.Supply()
+        self.feed(s, 0, 100)
+        self.assertTrue(s.should_alert(100))
+        self.feed(s, 1, 101)
+        self.assertTrue(s.should_alert(100))
+        s.ack()
+        self.feed(s, 2, 100)
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 3, 25)
+        self.assertTrue(s.should_alert(100))
+        self.feed(s, 4, 500)  # 補貨了，不用按也會停
+        self.assertFalse(s.should_alert(100))
+        self.feed(s, 5, 90)
+        self.assertTrue(s.should_alert(100))
+
+    def test_restock_is_not_ack(self):
+        """補貨後提醒會自己關掉。只比門檻多一點時，也不能當成按過「知道了」，不然下次剩四分之一才會說。"""
+        s = core.Supply()
+        self.feed(s, 0, 90)
+        self.assertTrue(s.should_alert(100))
+        self.feed(s, 1, 111)
+        self.assertFalse(s.should_alert(100))
+        s.ack()  # 提醒的視窗關掉時會呼叫
+        self.feed(s, 2, 100)
+        self.assertTrue(s.should_alert(100))
+
     def test_restock_rearms_alert(self):
         s = core.Supply()
         self.feed(s, 0, 90)
+        self.assertTrue(s.should_alert(100))
         s.ack()
         self.feed(s, 1, 500)
         self.assertFalse(s.should_alert(100))
@@ -185,14 +246,6 @@ class ExpLogic(unittest.TestCase):
         im[5:15, x:x + 6] = 255
         return im
 
-    def test_idle_then_moves_again(self):
-        w = core.ExpWatch()
-        w.feed(0, self.img(10))
-        w.feed(170, self.img(10))
-        self.assertAlmostEqual(w.idle_minutes(180), 3)
-        w.feed(510, self.img(40))
-        self.assertAlmostEqual(w.idle_minutes(540), 0.5)
-
     def test_idle_seconds(self):
         w = core.ExpWatch()
         w.feed(0, self.img(10))
@@ -200,14 +253,17 @@ class ExpLogic(unittest.TestCase):
         self.assertEqual(w.idle_seconds(5), float("inf"))  # 剛打開、人在城裡
         w.feed(6, self.img(20))
         self.assertEqual(w.idle_seconds(6), 0)
-        w.pause(20)  # 縮到最小不算經驗值有動
+        w.feed(21, self.img(20))
         self.assertEqual(w.idle_seconds(21), 15)
 
-    def test_time_without_a_picture_does_not_count(self):
+    def test_resized_window_is_not_exp(self):
+        """視窗改變大小時，經驗值那一塊也會變大變小，不能當成在練功。"""
         w = core.ExpWatch()
         w.feed(0, self.img(10))
-        w.pause(600)
-        self.assertLess(w.idle_minutes(610), 1)
+        w.feed(1, cv2.resize(self.img(10), (200, 24)))
+        self.assertEqual(w.idle_seconds(1), float("inf"))
+        w.feed(2, cv2.resize(self.img(40), (200, 24)))
+        self.assertEqual(w.idle_seconds(2), 0)
 
 
 if __name__ == "__main__":
